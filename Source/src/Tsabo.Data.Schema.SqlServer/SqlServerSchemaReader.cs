@@ -111,6 +111,7 @@ public sealed class SqlServerSchemaReader : ISchemaReader
         while (await reader.ReadAsync(cancellationToken))
         {
             var name = reader.GetString(1);
+
             if (_options.IgnoredColumns.Contains(name, StringComparer.OrdinalIgnoreCase))
                 continue;
 
@@ -124,7 +125,7 @@ public sealed class SqlServerSchemaReader : ISchemaReader
                     ? null
                     : reader.GetString(4),
                 IsAutoIncrement = reader.GetInt32(5) == 1,
-                IsPrimaryKey = reader.GetInt32(6) == 1,
+                IsPrimaryKey = reader.GetInt32(6) == 1
             });
         }
 
@@ -140,13 +141,15 @@ public sealed class SqlServerSchemaReader : ISchemaReader
             SELECT
                 i.name AS INDEX_NAME,
                 i.is_unique AS IS_UNIQUE,
-                c.name AS COLUMN_NAME
+                c.name AS COLUMN_NAME,
+                i.filter_definition AS FILTER_DEFINITION
             FROM sys.indexes i
             JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
             JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
             WHERE i.object_id = OBJECT_ID(@table)
               AND i.is_primary_key = 0
               AND i.type > 0
+              AND ic.is_included_column = 0
             ORDER BY i.name, ic.key_ordinal
             """;
 
@@ -159,7 +162,15 @@ public sealed class SqlServerSchemaReader : ISchemaReader
             var name = reader.GetString(0);
             if (!indexMap.TryGetValue(name, out var idx))
             {
-                idx = new IndexDefinition { Name = name, IsUnique = reader.GetBoolean(1) };
+                idx = new IndexDefinition
+                {
+                    Name = name,
+                    IsUnique = reader.GetBoolean(1),
+                    Filter = reader.IsDBNull(3)
+                        ? null
+                        : reader.GetString(3)
+                };
+
                 indexMap[name] = idx;
                 indexes.Add(idx);
             }
@@ -180,7 +191,8 @@ public sealed class SqlServerSchemaReader : ISchemaReader
                 fk.name AS FK_NAME,
                 c.name AS COLUMN_NAME,
                 pt.name AS REFERENCED_TABLE,
-                pc.name AS REFERENCED_COLUMN
+                pc.name AS REFERENCED_COLUMN,
+                fk.delete_referential_action_desc AS DELETE_ACTION
             FROM sys.foreign_keys fk
             JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
             JOIN sys.columns c ON c.object_id = fkc.parent_object_id AND c.column_id = fkc.parent_column_id
@@ -193,15 +205,14 @@ public sealed class SqlServerSchemaReader : ISchemaReader
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-        {
             foreignKeys.Add(new ForeignKeyDefinition
             {
                 Name = reader.GetString(0),
                 Column = reader.GetString(1),
                 ReferencedTable = reader.GetString(2),
                 ReferencedColumn = reader.GetString(3),
+                OnDelete = ReferentialActionExtensions.ParseReferentialAction(reader.GetString(4))
             });
-        }
 
         return foreignKeys;
     }

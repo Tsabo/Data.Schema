@@ -111,4 +111,23 @@ public class IdentityDbContextSchemaReaderTests
 
         await Assert.That(selfReferencingForeignKeyOps).IsEmpty();
     }
+
+    // Identity configures every relationship as cascade delete, and the SQL Server provider filters
+    // unique indexes on nullable columns ("[NormalizedUserName] IS NOT NULL"). Both must carry
+    // through so a schema read from the model recreates the same constraints.
+    [Test]
+    public async Task ReadAsync_IdentityDbContext_CarriesDeleteActionsAndIndexFilters()
+    {
+        await using var context = CreateContext();
+        var reader = new EFCoreSchemaReader(context);
+
+        var schema = await reader.ReadAsync();
+
+        var userRoles = schema.Tables.Single(p => p.Name == "AspNetUserRoles");
+        await Assert.That(userRoles.ForeignKeys.Select(p => p.OnDelete).Distinct()).IsEquivalentTo([ReferentialAction.Cascade]);
+
+        var users = schema.Tables.Single(p => p.Name == "AspNetUsers");
+        var userNameIndex = users.Indexes.Single(p => p.Name == "UserNameIndex");
+        await Assert.That(SqlExpression.AreEquivalent(userNameIndex.Filter, "NormalizedUserName IS NOT NULL")).IsTrue();
+    }
 }

@@ -1,3 +1,4 @@
+using System.Text;
 using Tsabo.Data.Schema.Abstractions;
 
 namespace Tsabo.Data.Schema.Postgres;
@@ -23,7 +24,7 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
                     Type = MigrationOperationType.CreateTable,
                     TableName = table.Name,
                     Sql = GenerateCreateTableSql(table),
-                    IsIgnored = isIgnored,
+                    IsIgnored = isIgnored
                 });
 
                 foreach (var item in table.Indexes)
@@ -34,7 +35,7 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
                         TableName = table.Name,
                         IndexName = item.Name,
                         Sql = GenerateCreateIndexSql(table.Name, item),
-                        IsIgnored = isIgnored,
+                        IsIgnored = isIgnored
                     });
                 }
 
@@ -45,7 +46,7 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
                         Type = MigrationOperationType.AddForeignKey,
                         TableName = table.Name,
                         Sql = GenerateAddForeignKeySql(table.Name, item),
-                        IsIgnored = isIgnored,
+                        IsIgnored = isIgnored
                     });
                 }
             }
@@ -63,10 +64,11 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
                             ColumnName = item.Name,
                             Sql = GenerateAddColumnSql(table.Name, item),
                             IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase)
-                                        || options.IgnoredColumns.Contains(item.Name, StringComparer.OrdinalIgnoreCase),
+                                        || options.IgnoredColumns.Contains(item.Name, StringComparer.OrdinalIgnoreCase)
                         });
                     }
-                    else if (!string.Equals(NormalizeType(currentCol.Type), NormalizeType(item.Type), StringComparison.OrdinalIgnoreCase))
+                    else if (!string.Equals(NormalizeType(currentCol.Type), NormalizeType(item.Type), StringComparison.Ordinal)
+                             || !item.IsPrimaryKey && currentCol.IsNullable != item.IsNullable)
                     {
                         diff.Operations.Add(new MigrationOperation
                         {
@@ -75,40 +77,69 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
                             ColumnName = item.Name,
                             Sql = GenerateAlterColumnSql(table.Name, item),
                             IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase)
-                                        || options.IgnoredColumns.Contains(item.Name, StringComparer.OrdinalIgnoreCase),
+                                        || options.IgnoredColumns.Contains(item.Name, StringComparer.OrdinalIgnoreCase)
                         });
                     }
                 }
 
-                var currentIndexes = currentTable.Indexes.ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
+                var tableIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase);
+
+                var currentIndexes = DefinitionComparison.ByName(currentTable.Indexes, p => p.Name);
                 foreach (var item in table.Indexes)
                 {
-                    if (!currentIndexes.ContainsKey(item.Name))
+                    if (currentIndexes.TryGetValue(item.Name, out var currentIndex))
                     {
+                        if (DefinitionComparison.IndexesEquivalent(currentIndex, item))
+                            continue;
+
+                        // Columns, uniqueness or filter changed: an index holds no data of its own,
+                        // so it is safe to drop and recreate.
                         diff.Operations.Add(new MigrationOperation
                         {
-                            Type = MigrationOperationType.CreateIndex,
+                            Type = MigrationOperationType.DropIndex,
                             TableName = table.Name,
                             IndexName = item.Name,
-                            Sql = GenerateCreateIndexSql(table.Name, item),
-                            IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase),
+                            Sql = $"DROP INDEX IF EXISTS \"{item.Name}\";",
+                            IsIgnored = tableIgnored
                         });
                     }
+
+                    diff.Operations.Add(new MigrationOperation
+                    {
+                        Type = MigrationOperationType.CreateIndex,
+                        TableName = table.Name,
+                        IndexName = item.Name,
+                        Sql = GenerateCreateIndexSql(table.Name, item),
+                        IsIgnored = tableIgnored
+                    });
                 }
 
-                var currentForeignKeys = currentTable.ForeignKeys.ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
+                var currentForeignKeys = DefinitionComparison.ByName(currentTable.ForeignKeys, p => p.Name);
                 foreach (var item in table.ForeignKeys)
                 {
-                    if (!currentForeignKeys.ContainsKey(item.Name))
+                    if (currentForeignKeys.TryGetValue(item.Name, out var currentForeignKey))
                     {
+                        if (DefinitionComparison.ForeignKeysReferenceSame(currentForeignKey, item) && currentForeignKey.OnDelete == item.OnDelete)
+                            continue;
+
+                        // The referenced columns or ON DELETE action changed: a constraint cannot be
+                        // altered in place, so drop it and add it back with the new definition.
                         pendingForeignKeys.Add(new MigrationOperation
                         {
-                            Type = MigrationOperationType.AddForeignKey,
+                            Type = MigrationOperationType.DropForeignKey,
                             TableName = table.Name,
-                            Sql = GenerateAddForeignKeySql(table.Name, item),
-                            IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase),
+                            Sql = $"ALTER TABLE \"{table.Name}\" DROP CONSTRAINT IF EXISTS \"{item.Name}\";",
+                            IsIgnored = tableIgnored
                         });
                     }
+
+                    pendingForeignKeys.Add(new MigrationOperation
+                    {
+                        Type = MigrationOperationType.AddForeignKey,
+                        TableName = table.Name,
+                        Sql = GenerateAddForeignKeySql(table.Name, item),
+                        IsIgnored = tableIgnored
+                    });
                 }
             }
         }
@@ -178,11 +209,17 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
             : string.Empty;
 
         var cols = string.Join(", ", index.Columns.Select(p => $"\"{p}\""));
-        return $"CREATE {unique}INDEX IF NOT EXISTS \"{index.Name}\" ON \"{tableName}\" ({cols});";
+        var where = string.IsNullOrWhiteSpace(index.Filter)
+            ? string.Empty
+            : $" WHERE {index.Filter}";
+
+        return $"CREATE {unique}INDEX IF NOT EXISTS \"{index.Name}\" ON \"{tableName}\" ({cols}){where};";
     }
 
-    private static string GenerateAddForeignKeySql(string tableName, ForeignKeyDefinition fk) =>
-        $"ALTER TABLE \"{tableName}\" ADD CONSTRAINT \"{fk.Name}\" FOREIGN KEY (\"{fk.Column}\") REFERENCES \"{fk.ReferencedTable}\" (\"{fk.ReferencedColumn}\");";
+    private static string GenerateAddForeignKeySql(string tableName, ForeignKeyDefinition fk)
+    {
+        return $"ALTER TABLE \"{tableName}\" ADD CONSTRAINT \"{fk.Name}\" FOREIGN KEY (\"{fk.Column}\") REFERENCES \"{fk.ReferencedTable}\" (\"{fk.ReferencedColumn}\"){fk.OnDelete.ToOnDeleteClause()};";
+    }
 
     private static string MapToPostgresType(ColumnDefinition col)
     {
@@ -193,7 +230,7 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
                 "INTEGER" or "INT" or "INT4" => "SERIAL",
                 "BIGINT" or "INT8" => "BIGSERIAL",
                 "SMALLINT" or "INT2" => "SMALLSERIAL",
-                var _ => col.Type,
+                _ => col.Type
             };
         }
 
@@ -203,6 +240,7 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
     private static string GetDefaultValueForType(string type)
     {
         var baseType = type.Split('(')[0].Trim().ToUpperInvariant();
+
         return baseType switch
         {
             "INTEGER" or "INT" or "INT4" or "BIGINT" or "INT8" or "SMALLINT" or "INT2" => "0",
@@ -210,10 +248,55 @@ public sealed class PostgresSchemaComparer : ISchemaComparer
             "BOOLEAN" or "BOOL" => "false",
             "TIMESTAMP" or "TIMESTAMPTZ" or "DATE" => "NOW()",
             "UUID" => "gen_random_uuid()",
-            var _ => "''",
+            _ => "''"
         };
     }
 
-    private static string NormalizeType(string type) =>
-        type.ToUpperInvariant().Split('(')[0].Trim();
+    /// <summary>
+    /// Reduces a type to the name PostgreSQL reports in <c>udt_name</c>, so a declared type and the
+    /// type read back from the catalog compare equal: <c>INTEGER</c>/<c>SERIAL</c> and <c>int4</c>,
+    /// <c>BOOLEAN</c> and <c>bool</c>, <c>timestamp with time zone</c> and <c>timestamptz</c>,
+    /// <c>text[]</c> and <c>_text</c>. Length, precision and scale modifiers are ignored.
+    /// </summary>
+    private static string NormalizeType(string type)
+    {
+        var text = type.Trim().ToUpperInvariant();
+
+        if (text.EndsWith("[]", StringComparison.Ordinal))
+            return "_" + NormalizeType(text[..^2]);
+
+        // Drop modifiers wherever they appear: "varchar(50)", "timestamp(3) with time zone".
+        var withoutModifiers = new StringBuilder(text.Length);
+        var depth = 0;
+        foreach (var ch in text)
+        {
+            if (ch == '(')
+                depth++;
+            else if (ch == ')')
+                depth = Math.Max(0, depth - 1);
+            else if (depth == 0)
+                withoutModifiers.Append(ch);
+        }
+
+        var baseType = string.Join(' ', withoutModifiers.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries));
+
+        return baseType switch
+        {
+            "INTEGER" or "INT" or "SERIAL" or "SERIAL4" => "INT4",
+            "BIGINT" or "BIGSERIAL" or "SERIAL8" => "INT8",
+            "SMALLINT" or "SMALLSERIAL" or "SERIAL2" => "INT2",
+            "BOOLEAN" => "BOOL",
+            "REAL" => "FLOAT4",
+            "DOUBLE PRECISION" => "FLOAT8",
+            "DECIMAL" => "NUMERIC",
+            "CHARACTER VARYING" => "VARCHAR",
+            "CHARACTER" or "CHAR" => "BPCHAR",
+            "BIT VARYING" => "VARBIT",
+            "TIMESTAMP WITH TIME ZONE" => "TIMESTAMPTZ",
+            "TIMESTAMP WITHOUT TIME ZONE" => "TIMESTAMP",
+            "TIME WITH TIME ZONE" => "TIMETZ",
+            "TIME WITHOUT TIME ZONE" => "TIME",
+            var other => other
+        };
+    }
 }

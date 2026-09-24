@@ -126,6 +126,38 @@ public class BackupHook : IMigrationHook
 var migrator = new SqliteSchemaMigrator(connectionString, [new BackupHook()]);
 ```
 
+## Keys, Indexes and Relationships
+
+```csharp
+new TableDefinition
+{
+    Name = "CardholderAccessLevel",
+    Columns =
+    [
+        // More than one IsPrimaryKey column produces a table-level PRIMARY KEY (a, b),
+        // in column declaration order.
+        new ColumnDefinition { Name = "CardholderId",  Type = "TEXT", IsPrimaryKey = true },
+        new ColumnDefinition { Name = "AccessLevelId", Type = "TEXT", IsPrimaryKey = true },
+        new ColumnDefinition { Name = "ScheduleId",    Type = "TEXT", IsNullable = true },
+    ],
+    Indexes =
+    [
+        // Filter is the predicate of a partial index, written without WHERE.
+        new IndexDefinition { Name = "IX_CAL_Schedule", Columns = ["ScheduleId"], Filter = "\"ScheduleId\" IS NOT NULL" },
+    ],
+    ForeignKeys =
+    [
+        new ForeignKeyDefinition { Name = "FK_CAL_Cardholder", Column = "CardholderId", ReferencedTable = "Cardholder", ReferencedColumn = "Id", OnDelete = ReferentialAction.Cascade },
+        new ForeignKeyDefinition { Name = "FK_CAL_Schedule",   Column = "ScheduleId",   ReferencedTable = "Schedule",   ReferencedColumn = "Id", OnDelete = ReferentialAction.SetNull },
+    ],
+}
+```
+
+- `OnDelete` accepts `NoAction` (the default), `Restrict`, `Cascade`, `SetNull` and `SetDefault`. The validators reject `SetNull` on a non-nullable column.
+- An index whose columns, uniqueness or filter change is dropped and recreated. A foreign key whose referenced column or `OnDelete` changes is dropped and re-added (SQLite cannot do this; see Limitations).
+- Filters are compared as text after removing identifier quotes, whitespace differences, letter case, outer parentheses and PostgreSQL `::type` casts. Inner parentheses matter, so write a compound predicate the way PostgreSQL stores it, with each operand parenthesised: `("DeletedAt" IS NULL) AND ("Name" <> '')`. Otherwise the index is recreated on every run.
+- SQLite does not store foreign key names. The reader recovers them from `CONSTRAINT name` in the `CREATE TABLE` text, and the SQLite comparer matches foreign keys by column and referenced column rather than by name.
+
 ## Validation
 
 ```csharp
@@ -152,7 +184,9 @@ This uses `GetRelationalTypeMapping().StoreType` under the hood, so the column t
 
 - **SQLite does not support `ALTER COLUMN`** — type changes are flagged as warnings and skipped. A table rebuild is required; this library does not perform it automatically.
 - Schema reading is scoped to the `dbo` schema (SQL Server) and `public` schema (PostgreSQL). Multi-schema support is not currently planned.
-- Destructive operations (`DROP TABLE`, `DROP COLUMN`) are generated when the target schema omits a table or column. Review the diff before applying in production.
+- **SQLite cannot add or change a foreign key on an existing table.** A new foreign key, or a changed `OnDelete`, is flagged as a warning and skipped; foreign keys take effect when the table is created.
+- Tables and columns missing from the target are left in place; `DROP TABLE` and `DROP COLUMN` are never generated. Indexes and foreign keys are only dropped when they are recreated with a new definition.
+- Foreign keys are single-column: `ForeignKeyDefinition` has one `Column` and one `ReferencedColumn`.
 
 ## License
 

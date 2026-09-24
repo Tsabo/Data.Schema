@@ -60,8 +60,9 @@ public sealed class EFCoreSchemaReader(DbContext context) : ISchemaReader
                 tableDefinition.Indexes.Add(new IndexDefinition
                 {
                     Name = index.Name,
-                    Columns = index.Columns.Select(c => c.Name).ToList(),
-                    IsUnique = index.IsUnique
+                    Columns = [.. index.Columns.Select(p => p.Name)],
+                    IsUnique = index.IsUnique,
+                    Filter = index.Filter
                 });
             }
 
@@ -74,7 +75,8 @@ public sealed class EFCoreSchemaReader(DbContext context) : ISchemaReader
                         Name = fk.Name,
                         Column = fk.Columns[i].Name,
                         ReferencedTable = fk.PrincipalTable.Name,
-                        ReferencedColumn = fk.PrincipalColumns[i].Name
+                        ReferencedColumn = fk.PrincipalColumns[i].Name,
+                        OnDelete = ToReferentialAction(fk.OnDeleteAction)
                     });
                 }
             }
@@ -83,6 +85,18 @@ public sealed class EFCoreSchemaReader(DbContext context) : ISchemaReader
         }
 
         return Task.FromResult(schema);
+    }
+
+    private static ReferentialAction ToReferentialAction(Microsoft.EntityFrameworkCore.Migrations.ReferentialAction action)
+    {
+        return action switch
+        {
+            Microsoft.EntityFrameworkCore.Migrations.ReferentialAction.Restrict => ReferentialAction.Restrict,
+            Microsoft.EntityFrameworkCore.Migrations.ReferentialAction.Cascade => ReferentialAction.Cascade,
+            Microsoft.EntityFrameworkCore.Migrations.ReferentialAction.SetNull => ReferentialAction.SetNull,
+            Microsoft.EntityFrameworkCore.Migrations.ReferentialAction.SetDefault => ReferentialAction.SetDefault,
+            _ => ReferentialAction.NoAction
+        };
     }
 
     private static bool IsIntegerType(Type type)

@@ -1,9 +1,10 @@
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 using Tsabo.Data.Schema.Abstractions;
 
 namespace Tsabo.Data.Schema.Sqlite;
 
-public sealed class SqliteSchemaReader : ISchemaReader
+public sealed partial class SqliteSchemaReader : ISchemaReader
 {
     private readonly string _connectionString;
     private readonly SchemaOptions _options;
@@ -73,6 +74,7 @@ public sealed class SqliteSchemaReader : ISchemaReader
         while (await reader.ReadAsync(cancellationToken))
         {
             var name = reader.GetString(1);
+
             if (_options.IgnoredColumns.Contains(name, StringComparer.OrdinalIgnoreCase))
                 continue;
 
@@ -85,7 +87,7 @@ public sealed class SqliteSchemaReader : ISchemaReader
                 DefaultValue = reader.IsDBNull(4)
                     ? null
                     : reader.GetString(4),
-                IsPrimaryKey = reader.GetInt32(5) > 0,
+                IsPrimaryKey = reader.GetInt32(5) > 0
             });
         }
 
@@ -107,52 +109,104 @@ public sealed class SqliteSchemaReader : ISchemaReader
         await using var listCmd = connection.CreateCommand();
         listCmd.CommandText = $"PRAGMA index_list(\"{tableName}\")";
 
-        var indexNames = new List<(string Name, bool IsUnique)>();
+        var indexNames = new List<(string Name, bool IsUnique, bool IsPartial)>();
         await using (var reader = await listCmd.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
             {
                 var origin = reader.GetString(3);
+
                 if (origin == "pk")
                     continue;
 
-                indexNames.Add((reader.GetString(1), reader.GetInt32(2) == 1));
+                indexNames.Add((reader.GetString(1), reader.GetInt32(2) == 1, reader.GetInt32(4) == 1));
             }
         }
 
-        foreach (var (name, isUnique) in indexNames)
+        foreach (var (name, isUnique, isPartial) in indexNames)
         {
             var columns = new List<string>();
-            await using var infoCmd = connection.CreateCommand();
-            infoCmd.CommandText = $"PRAGMA index_info(\"{name}\")";
-            await using var infoReader = await infoCmd.ExecuteReaderAsync(cancellationToken);
-            while (await infoReader.ReadAsync(cancellationToken))
-                columns.Add(infoReader.GetString(2));
+            await using (var infoCmd = connection.CreateCommand())
+            {
+                infoCmd.CommandText = $"PRAGMA index_info(\"{name}\")";
+                await using var infoReader = await infoCmd.ExecuteReaderAsync(cancellationToken);
+                while (await infoReader.ReadAsync(cancellationToken))
+                    columns.Add(infoReader.GetString(2));
+            }
 
-            indexes.Add(new IndexDefinition { Name = name, IsUnique = isUnique, Columns = columns });
+            var filter = isPartial
+                ? await GetIndexFilterAsync(connection, name, cancellationToken)
+                : null;
+
+            indexes.Add(new IndexDefinition { Name = name, IsUnique = isUnique, Columns = columns, Filter = filter });
         }
 
         return indexes;
     }
 
+    private static async Task<string?> GetIndexFilterAsync(SqliteConnection connection, string indexName, CancellationToken cancellationToken)
+    {
+        // SQLite keeps no parsed form of a partial index predicate; recover it from the DDL text.
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT sql FROM sqlite_master WHERE type='index' AND name=@name";
+        cmd.Parameters.AddWithValue("@name", indexName);
+        var createSql = await cmd.ExecuteScalarAsync(cancellationToken) as string;
+
+        if (createSql is null)
+            return null;
+
+        var match = IndexFilterRegex().Match(createSql);
+
+        return match.Success
+            ? match.Groups["filter"].Value.Trim().TrimEnd(';').Trim()
+            : null;
+    }
+
     private static async Task<List<ForeignKeyDefinition>> GetForeignKeysAsync(SqliteConnection connection, string tableName, CancellationToken cancellationToken)
     {
+        // PRAGMA foreign_key_list does not report constraint names; recover any declared
+        // "CONSTRAINT name FOREIGN KEY (column)" from the CREATE TABLE text.
+        var declaredNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        await using (var sqlCmd = connection.CreateCommand())
+        {
+            sqlCmd.CommandText = "SELECT sql FROM sqlite_master WHERE type='table' AND name=@table";
+            sqlCmd.Parameters.AddWithValue("@table", tableName);
+            if (await sqlCmd.ExecuteScalarAsync(cancellationToken) is string createSql)
+            {
+                foreach (Match match in NamedForeignKeyRegex().Matches(createSql))
+                    declaredNames.TryAdd(match.Groups["column"].Value, match.Groups["name"].Value);
+            }
+        }
+
         var foreignKeys = new List<ForeignKeyDefinition>();
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = $"PRAGMA foreign_key_list(\"{tableName}\")";
 
+        // Columns: id, seq, table, from, to, on_update, on_delete, match.
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
+            var referencedTable = reader.GetString(2);
+            var column = reader.GetString(3);
+
             foreignKeys.Add(new ForeignKeyDefinition
             {
-                Name = $"FK_{tableName}_{reader.GetString(2)}_{reader.GetString(3)}",
-                Column = reader.GetString(3),
-                ReferencedTable = reader.GetString(2),
+                Name = declaredNames.TryGetValue(column, out var declaredName)
+                    ? declaredName
+                    : $"FK_{tableName}_{referencedTable}_{column}",
+                Column = column,
+                ReferencedTable = referencedTable,
                 ReferencedColumn = reader.GetString(4),
+                OnDelete = ReferentialActionExtensions.ParseReferentialAction(reader.GetString(6))
             });
         }
 
         return foreignKeys;
     }
+
+    [GeneratedRegex(@"\)\s*WHERE\s+(?<filter>.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex IndexFilterRegex();
+
+    [GeneratedRegex(@"CONSTRAINT\s+[""`\[]?(?<name>[^""`\]\s]+)[""`\]]?\s+FOREIGN\s+KEY\s*\(\s*[""`\[]?(?<column>[^""`\]\s,)]+)[""`\]]?\s*\)", RegexOptions.IgnoreCase)]
+    private static partial Regex NamedForeignKeyRegex();
 }

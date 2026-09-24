@@ -11,7 +11,7 @@ public sealed class SqlServerSchemaValidator : ISchemaValidator
         "MONEY", "NCHAR", "NTEXT", "NUMERIC", "NVARCHAR", "REAL",
         "ROWVERSION", "SMALLDATETIME", "SMALLINT", "SMALLMONEY", "SQL_VARIANT",
         "TEXT", "TIME", "TIMESTAMP", "TINYINT", "UNIQUEIDENTIFIER",
-        "VARBINARY", "VARCHAR", "XML",
+        "VARBINARY", "VARCHAR", "XML"
     };
 
     public ValidationResult Validate(SchemaDefinition schema)
@@ -66,17 +66,26 @@ public sealed class SqlServerSchemaValidator : ISchemaValidator
                 if (item.ReferencedTable.Equals(table.Name, StringComparison.OrdinalIgnoreCase))
                 {
                     result.Errors.Add($"Table '{table.Name}' has a self-referencing foreign key '{item.Name}'.");
+
                     continue;
                 }
 
                 if (!allTableNames.Contains(item.ReferencedTable))
                     result.Errors.Add($"Foreign key '{item.Name}' in table '{table.Name}' references non-existent table '{item.ReferencedTable}'.");
+
+                var column = table.Columns.FirstOrDefault(p => p.Name.Equals(item.Column, StringComparison.OrdinalIgnoreCase));
+                if (column is null)
+                    result.Errors.Add($"Foreign key '{item.Name}' in table '{table.Name}' uses non-existent column '{item.Column}'.");
+                else if (item.OnDelete == ReferentialAction.SetNull && !column.IsNullable)
+                    result.Errors.Add($"Foreign key '{item.Name}' in table '{table.Name}' is ON DELETE SET NULL but column '{item.Column}' is not nullable.");
             }
         }
 
         return result;
     }
 
-    private static bool IsValidIdentifier(string name) =>
-        !string.IsNullOrWhiteSpace(name) && name.All(p => char.IsLetterOrDigit(p) || p == '_');
+    private static bool IsValidIdentifier(string name)
+    {
+        return !string.IsNullOrWhiteSpace(name) && name.All(p => char.IsLetterOrDigit(p) || p == '_');
+    }
 }

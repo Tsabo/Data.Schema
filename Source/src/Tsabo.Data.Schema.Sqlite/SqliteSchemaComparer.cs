@@ -20,7 +20,7 @@ public sealed class SqliteSchemaComparer : ISchemaComparer
                     Type = MigrationOperationType.CreateTable,
                     TableName = table.Name,
                     Sql = GenerateCreateTableSql(table),
-                    IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase),
+                    IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase)
                 });
 
                 foreach (var item in table.Indexes)
@@ -31,7 +31,7 @@ public sealed class SqliteSchemaComparer : ISchemaComparer
                         TableName = table.Name,
                         IndexName = item.Name,
                         Sql = GenerateCreateIndexSql(table.Name, item),
-                        IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase),
+                        IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase)
                     });
                 }
             }
@@ -49,7 +49,7 @@ public sealed class SqliteSchemaComparer : ISchemaComparer
                             ColumnName = item.Name,
                             Sql = GenerateAddColumnSql(table.Name, item),
                             IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase)
-                                        || options.IgnoredColumns.Contains(item.Name, StringComparer.OrdinalIgnoreCase),
+                                        || options.IgnoredColumns.Contains(item.Name, StringComparer.OrdinalIgnoreCase)
                         });
                     }
                     else if (!string.Equals(currentCol.Type, item.Type, StringComparison.OrdinalIgnoreCase))
@@ -62,31 +62,50 @@ public sealed class SqliteSchemaComparer : ISchemaComparer
                             Sql = string.Empty,
                             Warning = $"SQLite does not support ALTER COLUMN. Column '{table.Name}.{item.Name}' type change from '{currentCol.Type}' to '{item.Type}' requires a table rebuild.",
                             IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase)
-                                        || options.IgnoredColumns.Contains(item.Name, StringComparer.OrdinalIgnoreCase),
+                                        || options.IgnoredColumns.Contains(item.Name, StringComparer.OrdinalIgnoreCase)
                         });
                     }
                 }
 
-                var currentIndexes = currentTable.Indexes.ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
+                var tableIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase);
+
+                var currentIndexes = DefinitionComparison.ByName(currentTable.Indexes, p => p.Name);
                 foreach (var item in table.Indexes)
                 {
-                    if (!currentIndexes.ContainsKey(item.Name))
+                    if (currentIndexes.TryGetValue(item.Name, out var currentIndex))
                     {
+                        if (DefinitionComparison.IndexesEquivalent(currentIndex, item))
+                            continue;
+
+                        // Columns, uniqueness or filter changed: an index holds no data of its own,
+                        // so it is safe to drop and recreate.
                         diff.Operations.Add(new MigrationOperation
                         {
-                            Type = MigrationOperationType.CreateIndex,
+                            Type = MigrationOperationType.DropIndex,
                             TableName = table.Name,
                             IndexName = item.Name,
-                            Sql = GenerateCreateIndexSql(table.Name, item),
-                            IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase),
+                            Sql = $"DROP INDEX IF EXISTS \"{item.Name}\";",
+                            IsIgnored = tableIgnored
                         });
                     }
+
+                    diff.Operations.Add(new MigrationOperation
+                    {
+                        Type = MigrationOperationType.CreateIndex,
+                        TableName = table.Name,
+                        IndexName = item.Name,
+                        Sql = GenerateCreateIndexSql(table.Name, item),
+                        IsIgnored = tableIgnored
+                    });
                 }
 
-                var currentForeignKeys = currentTable.ForeignKeys.ToDictionary(p => p.Name, StringComparer.OrdinalIgnoreCase);
                 foreach (var item in table.ForeignKeys)
                 {
-                    if (!currentForeignKeys.ContainsKey(item.Name))
+                    // SQLite's catalog does not expose foreign key names, so match on the referenced
+                    // columns rather than on the name.
+                    var currentForeignKey = currentTable.ForeignKeys.FirstOrDefault(p => DefinitionComparison.ForeignKeysReferenceSame(p, item));
+
+                    if (currentForeignKey is null)
                     {
                         diff.Operations.Add(new MigrationOperation
                         {
@@ -94,7 +113,18 @@ public sealed class SqliteSchemaComparer : ISchemaComparer
                             TableName = table.Name,
                             Sql = string.Empty,
                             Warning = $"SQLite does not support ADD CONSTRAINT. Foreign key '{item.Name}' on '{table.Name}' requires a table rebuild.",
-                            IsIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase),
+                            IsIgnored = tableIgnored
+                        });
+                    }
+                    else if (currentForeignKey.OnDelete != item.OnDelete)
+                    {
+                        diff.Operations.Add(new MigrationOperation
+                        {
+                            Type = MigrationOperationType.AddForeignKey,
+                            TableName = table.Name,
+                            Sql = string.Empty,
+                            Warning = $"SQLite cannot alter a foreign key. Changing ON DELETE of '{item.Name}' on '{table.Name}' from {currentForeignKey.OnDelete.ToSql()} to {item.OnDelete.ToSql()} requires a table rebuild.",
+                            IsIgnored = tableIgnored
                         });
                     }
                 }
@@ -133,7 +163,13 @@ public sealed class SqliteSchemaComparer : ISchemaComparer
             lines.Add($"    PRIMARY KEY ({string.Join(", ", pkCols.Select(p => $"\"{p.Name}\""))})");
 
         foreach (var item in table.ForeignKeys)
-            lines.Add($"    FOREIGN KEY (\"{item.Column}\") REFERENCES \"{item.ReferencedTable}\" (\"{item.ReferencedColumn}\")");
+        {
+            var constraint = string.IsNullOrWhiteSpace(item.Name)
+                ? string.Empty
+                : $"CONSTRAINT \"{item.Name}\" ";
+
+            lines.Add($"    {constraint}FOREIGN KEY (\"{item.Column}\") REFERENCES \"{item.ReferencedTable}\" (\"{item.ReferencedColumn}\"){item.OnDelete.ToOnDeleteClause()}");
+        }
 
         return $"CREATE TABLE \"{table.Name}\" (\n{string.Join(",\n", lines)}\n);";
     }
@@ -160,15 +196,21 @@ public sealed class SqliteSchemaComparer : ISchemaComparer
             : string.Empty;
 
         var cols = string.Join(", ", index.Columns.Select(p => $"\"{p}\""));
-        return $"CREATE {unique}INDEX IF NOT EXISTS \"{index.Name}\" ON \"{tableName}\" ({cols});";
+        var where = string.IsNullOrWhiteSpace(index.Filter)
+            ? string.Empty
+            : $" WHERE {index.Filter}";
+
+        return $"CREATE {unique}INDEX IF NOT EXISTS \"{index.Name}\" ON \"{tableName}\" ({cols}){where};";
     }
 
-    private static string GetDefaultValueForType(string type) =>
-        type.ToUpperInvariant() switch
+    private static string GetDefaultValueForType(string type)
+    {
+        return type.ToUpperInvariant() switch
         {
             "INTEGER" or "INT" or "BIGINT" or "SMALLINT" => "0",
             "REAL" or "FLOAT" or "DOUBLE" or "NUMERIC" => "0.0",
             "BOOLEAN" => "0",
-            var _ => "''",
+            _ => "''"
         };
+    }
 }

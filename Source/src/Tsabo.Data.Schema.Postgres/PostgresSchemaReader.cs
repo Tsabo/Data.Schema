@@ -92,8 +92,11 @@ public sealed class PostgresSchemaReader : ISchemaReader
                 EXISTS (
                     SELECT 1 FROM information_schema.table_constraints tc
                     JOIN information_schema.key_column_usage kcu
-                        ON tc.constraint_name = kcu.constraint_name
+                        ON tc.constraint_schema = kcu.constraint_schema
+                       AND tc.constraint_name = kcu.constraint_name
+                       AND tc.table_name = kcu.table_name
                     WHERE tc.constraint_type = 'PRIMARY KEY'
+                      AND tc.table_schema = c.table_schema
                       AND tc.table_name = c.table_name
                       AND kcu.column_name = c.column_name
                 ) AS is_pk
@@ -109,6 +112,7 @@ public sealed class PostgresSchemaReader : ISchemaReader
         while (await reader.ReadAsync(cancellationToken))
         {
             var name = reader.GetString(1);
+
             if (_options.IgnoredColumns.Contains(name, StringComparer.OrdinalIgnoreCase))
                 continue;
 
@@ -128,7 +132,7 @@ public sealed class PostgresSchemaReader : ISchemaReader
                 IsNullable = reader.GetString(3) == "YES",
                 DefaultValue = defaultValue,
                 IsAutoIncrement = isAutoIncrement,
-                IsPrimaryKey = reader.GetBoolean(5),
+                IsPrimaryKey = reader.GetBoolean(5)
             });
         }
 
@@ -139,19 +143,24 @@ public sealed class PostgresSchemaReader : ISchemaReader
     {
         var indexes = new List<IndexDefinition>();
         await using var cmd = connection.CreateCommand();
+        // Columns are returned in index key order (their position in indkey), not table order.
         cmd.CommandText =
             """
             SELECT
                 i.relname AS index_name,
                 ix.indisunique AS is_unique,
-                a.attname AS column_name
+                a.attname AS column_name,
+                pg_get_expr(ix.indpred, ix.indrelid) AS filter
             FROM pg_class t
+            JOIN pg_namespace n ON n.oid = t.relnamespace
             JOIN pg_index ix ON ix.indrelid = t.oid
             JOIN pg_class i ON i.oid = ix.indexrelid
-            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
+            JOIN LATERAL unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, position) ON TRUE
+            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
             WHERE t.relname = @table
+              AND n.nspname = 'public'
               AND NOT ix.indisprimary
-            ORDER BY i.relname, a.attnum
+            ORDER BY i.relname, k.position
             """;
 
         cmd.Parameters.AddWithValue("@table", tableName);
@@ -163,7 +172,15 @@ public sealed class PostgresSchemaReader : ISchemaReader
             var name = reader.GetString(0);
             if (!indexMap.TryGetValue(name, out var idx))
             {
-                idx = new IndexDefinition { Name = name, IsUnique = reader.GetBoolean(1) };
+                idx = new IndexDefinition
+                {
+                    Name = name,
+                    IsUnique = reader.GetBoolean(1),
+                    Filter = reader.IsDBNull(3)
+                        ? null
+                        : reader.GetString(3)
+                };
+
                 indexMap[name] = idx;
                 indexes.Add(idx);
             }
@@ -178,37 +195,55 @@ public sealed class PostgresSchemaReader : ISchemaReader
     {
         var foreignKeys = new List<ForeignKeyDefinition>();
         await using var cmd = connection.CreateCommand();
+        // pg_constraint pairs each referencing column with its referenced column by position, so a
+        // composite key yields one row per column pair rather than every combination.
         cmd.CommandText =
             """
             SELECT
-                tc.constraint_name,
-                kcu.column_name,
-                ccu.table_name AS foreign_table_name,
-                ccu.column_name AS foreign_column_name
-            FROM information_schema.table_constraints tc
-            JOIN information_schema.key_column_usage kcu
-                ON tc.constraint_name = kcu.constraint_name
-            JOIN information_schema.constraint_column_usage ccu
-                ON ccu.constraint_name = tc.constraint_name
-            WHERE tc.constraint_type = 'FOREIGN KEY'
-              AND tc.table_name = @table
-              AND tc.table_schema = 'public'
+                con.conname AS constraint_name,
+                a.attname AS column_name,
+                rt.relname AS foreign_table_name,
+                ra.attname AS foreign_column_name,
+                con.confdeltype AS delete_type
+            FROM pg_constraint con
+            JOIN pg_class t ON t.oid = con.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            JOIN pg_class rt ON rt.oid = con.confrelid
+            JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, ref_attnum, position) ON TRUE
+            JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+            JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.ref_attnum
+            WHERE con.contype = 'f'
+              AND t.relname = @table
+              AND n.nspname = 'public'
+            ORDER BY con.conname, k.position
             """;
 
         cmd.Parameters.AddWithValue("@table", tableName);
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-        {
             foreignKeys.Add(new ForeignKeyDefinition
             {
                 Name = reader.GetString(0),
                 Column = reader.GetString(1),
                 ReferencedTable = reader.GetString(2),
                 ReferencedColumn = reader.GetString(3),
+                OnDelete = ToReferentialAction(reader.GetChar(4))
             });
-        }
 
         return foreignKeys;
+    }
+
+    // pg_constraint.confdeltype codes.
+    private static ReferentialAction ToReferentialAction(char code)
+    {
+        return code switch
+        {
+            'r' => ReferentialAction.Restrict,
+            'c' => ReferentialAction.Cascade,
+            'n' => ReferentialAction.SetNull,
+            'd' => ReferentialAction.SetDefault,
+            _ => ReferentialAction.NoAction
+        };
     }
 }

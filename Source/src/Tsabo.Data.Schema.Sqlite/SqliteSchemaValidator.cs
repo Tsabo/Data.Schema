@@ -10,7 +10,7 @@ public sealed class SqliteSchemaValidator : ISchemaValidator
         "REAL", "FLOAT", "DOUBLE", "NUMERIC", "DECIMAL",
         "TEXT", "CHAR", "VARCHAR", "NVARCHAR", "CLOB",
         "BLOB", "BOOLEAN", "DATE", "DATETIME", "TIMESTAMP",
-        "GUID",
+        "GUID"
     };
 
     public ValidationResult Validate(SchemaDefinition schema)
@@ -69,11 +69,18 @@ public sealed class SqliteSchemaValidator : ISchemaValidator
                 if (item.ReferencedTable.Equals(table.Name, StringComparison.OrdinalIgnoreCase))
                 {
                     result.Errors.Add($"Table '{table.Name}' has a self-referencing foreign key '{item.Name}'. Self-referencing FKs are not supported.");
+
                     continue;
                 }
 
                 if (!allTableNames.Contains(item.ReferencedTable))
                     result.Errors.Add($"Foreign key '{item.Name}' in table '{table.Name}' references non-existent table '{item.ReferencedTable}'.");
+
+                var column = table.Columns.FirstOrDefault(p => p.Name.Equals(item.Column, StringComparison.OrdinalIgnoreCase));
+                if (column is null)
+                    result.Errors.Add($"Foreign key '{item.Name}' in table '{table.Name}' uses non-existent column '{item.Column}'.");
+                else if (item.OnDelete == ReferentialAction.SetNull && !column.IsNullable)
+                    result.Errors.Add($"Foreign key '{item.Name}' in table '{table.Name}' is ON DELETE SET NULL but column '{item.Column}' is not nullable.");
             }
         }
 
@@ -88,7 +95,7 @@ public sealed class SqliteSchemaValidator : ISchemaValidator
         foreach (var t in schema.Tables)
         {
             if (!graph.ContainsKey(t.Name))
-                graph[t.Name] = t.ForeignKeys.Select(fk => fk.ReferencedTable).ToList();
+                graph[t.Name] = [.. t.ForeignKeys.Select(p => p.ReferencedTable)];
         }
 
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
