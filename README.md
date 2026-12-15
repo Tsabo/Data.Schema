@@ -158,6 +158,42 @@ new TableDefinition
 - Filters are compared as text after removing identifier quotes, whitespace differences, letter case, outer parentheses and PostgreSQL `::type` casts. Inner parentheses matter, so write a compound predicate the way PostgreSQL stores it, with each operand parenthesised: `("DeletedAt" IS NULL) AND ("Name" <> '')`. Otherwise the index is recreated on every run.
 - SQLite does not store foreign key names. The reader recovers them from `CONSTRAINT name` in the `CREATE TABLE` text, and the SQLite comparer matches foreign keys by column and referenced column rather than by name.
 
+## SQLite Virtual Tables
+
+Virtual tables such as FTS5 full-text indexes live in `SchemaDefinition.VirtualTables`. Each module has its own argument grammar, so arguments are kept as the text you would write between the parentheses:
+
+```csharp
+// CREATE VIRTUAL TABLE chunks_fts USING fts5(
+//     text, headings, doc_set UNINDEXED, tokenize = "porter unicode61 tokenchars '_.'")
+var target = new SchemaDefinition
+{
+    VirtualTables =
+    [
+        new VirtualTableDefinition
+        {
+            Name      = "chunks_fts",
+            Module    = "fts5",
+            Arguments = ["text", "headings", "doc_set UNINDEXED", "tokenize = \"porter unicode61 tokenchars '_.'\""],
+        },
+    ],
+};
+```
+
+- The reader parses each table's module and arguments from its stored `CREATE VIRTUAL TABLE` text, so it does not need the module loaded. The module's shadow tables (`chunks_fts_data`, `chunks_fts_idx`, ...) are not part of the model, and SQLite creates and drops them itself.
+- Missing virtual tables are created after ordinary tables, so an external-content FTS5 table can name its content table.
+- Arguments are compared after whitespace is normalised; quoted text and letter case are significant.
+- A virtual table cannot be altered. When its module or arguments change, the comparer warns and skips it. Set `RecreateOnChange = true` to drop and recreate it instead. That loses any data the table stores itself, which includes a plain FTS5 table like the one above. An external-content or contentless FTS5 table only needs `INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')` afterwards.
+- FTS5 and R*Tree are built into the SQLite that Microsoft.Data.Sqlite bundles. Load any other module on the migrator's connection:
+
+  ```csharp
+  var migrator = new SqliteSchemaMigrator(connectionString)
+  {
+      ConfigureConnection = connection => connection.LoadExtension("vec0"),
+  };
+  ```
+
+- EF Core has no notion of a virtual table. If an entity maps onto one, exclude it from the EF-derived schema and add a `VirtualTableDefinition` by hand. The PostgreSQL and SQL Server providers ignore `VirtualTables`, and their validators warn when the list is not empty.
+
 ## Validation
 
 ```csharp
@@ -185,7 +221,7 @@ This uses `GetRelationalTypeMapping().StoreType` under the hood, so the column t
 - **SQLite does not support `ALTER COLUMN`** — type changes are flagged as warnings and skipped. A table rebuild is required; this library does not perform it automatically.
 - Schema reading is scoped to the `dbo` schema (SQL Server) and `public` schema (PostgreSQL). Multi-schema support is not currently planned.
 - **SQLite cannot add or change a foreign key on an existing table.** A new foreign key, or a changed `OnDelete`, is flagged as a warning and skipped; foreign keys take effect when the table is created.
-- Tables and columns missing from the target are left in place; `DROP TABLE` and `DROP COLUMN` are never generated. Indexes and foreign keys are only dropped when they are recreated with a new definition.
+- Tables and columns missing from the target are left in place; `DROP TABLE` and `DROP COLUMN` are never generated, except to recreate a virtual table that has `RecreateOnChange` set. Indexes and foreign keys are only dropped when they are recreated with a new definition.
 - Foreign keys are single-column: `ForeignKeyDefinition` has one `Column` and one `ReferencedColumn`.
 
 ## License

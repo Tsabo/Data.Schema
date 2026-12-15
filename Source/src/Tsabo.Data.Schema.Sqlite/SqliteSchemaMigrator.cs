@@ -20,6 +20,13 @@ public sealed class SqliteSchemaMigrator : ISchemaMigrator
         _hooks = hooks ?? [];
     }
 
+    /// <summary>
+    /// Runs on the migrator's connection right after it opens, before any operation. Use it to load a
+    /// module that is not compiled into SQLite, e.g. <c>connection =&gt; connection.LoadExtension("vec0")</c>.
+    /// FTS5 and R*Tree are built into the SQLite that Microsoft.Data.Sqlite bundles and need nothing.
+    /// </summary>
+    public Action<SqliteConnection>? ConfigureConnection { get; init; }
+
     public async Task<MigrationResult> MigrateAsync(SchemaDiff diff, SchemaOptions? options = null, CancellationToken cancellationToken = default)
     {
         options ??= new SchemaOptions();
@@ -41,6 +48,7 @@ public sealed class SqliteSchemaMigrator : ISchemaMigrator
 
         await using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
+        ConfigureConnection?.Invoke(connection);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         try

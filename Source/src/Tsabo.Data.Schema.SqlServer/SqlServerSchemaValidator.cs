@@ -18,6 +18,9 @@ public sealed class SqlServerSchemaValidator : ISchemaValidator
     {
         var result = new ValidationResult();
 
+        if (schema.VirtualTables.Count > 0)
+            result.Warnings.Add("Virtual tables are SQLite-only and are ignored by the SQL Server provider.");
+
         if (schema.Tables.Count == 0)
             return result;
 

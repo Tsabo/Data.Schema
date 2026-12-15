@@ -131,7 +131,57 @@ public sealed class SqliteSchemaComparer : ISchemaComparer
             }
         }
 
+        CompareVirtualTables(current, target, options, diff);
+
         return diff;
+    }
+
+    private static void CompareVirtualTables(SchemaDefinition current, SchemaDefinition target, SchemaOptions options, SchemaDiff diff)
+    {
+        // Added after the ordinary tables: an external-content FTS5 table names its content table.
+        var currentVirtualTables = DefinitionComparison.ByName(current.VirtualTables, p => p.Name);
+
+        foreach (var table in target.VirtualTables)
+        {
+            var isIgnored = options.IgnoredTables.Contains(table.Name, StringComparer.OrdinalIgnoreCase);
+
+            if (currentVirtualTables.TryGetValue(table.Name, out var currentTable))
+            {
+                if (SqliteVirtualTableSql.AreEquivalent(currentTable, table))
+                    continue;
+
+                if (!table.RecreateOnChange)
+                {
+                    diff.Operations.Add(new MigrationOperation
+                    {
+                        Type = MigrationOperationType.ModifyVirtualTable,
+                        TableName = table.Name,
+                        Sql = string.Empty,
+                        Warning = $"SQLite cannot alter a virtual table. Virtual table '{table.Name}' changed and must be dropped and recreated; set RecreateOnChange to do this automatically.",
+                        IsIgnored = isIgnored
+                    });
+
+                    continue;
+                }
+
+                diff.Operations.Add(new MigrationOperation
+                {
+                    Type = MigrationOperationType.DropVirtualTable,
+                    TableName = table.Name,
+                    Sql = $"DROP TABLE IF EXISTS \"{table.Name}\";",
+                    Warning = $"Virtual table '{table.Name}' is dropped and recreated because its definition changed. Any data it stores itself is lost.",
+                    IsIgnored = isIgnored
+                });
+            }
+
+            diff.Operations.Add(new MigrationOperation
+            {
+                Type = MigrationOperationType.CreateVirtualTable,
+                TableName = table.Name,
+                Sql = SqliteVirtualTableSql.GenerateCreate(table),
+                IsIgnored = isIgnored
+            });
+        }
     }
 
     private static string GenerateCreateTableSql(TableDefinition table)

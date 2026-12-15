@@ -17,7 +17,7 @@ public sealed class SqliteSchemaValidator : ISchemaValidator
     {
         var result = new ValidationResult();
 
-        if (schema.Tables.Count == 0)
+        if (schema.Tables.Count == 0 && schema.VirtualTables.Count == 0)
             return result;
 
         var tableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -85,8 +85,37 @@ public sealed class SqliteSchemaValidator : ISchemaValidator
         }
 
         DetectCircularForeignKeys(schema, result);
+        ValidateVirtualTables(schema, tableNames, result);
 
         return result;
+    }
+
+    private static void ValidateVirtualTables(SchemaDefinition schema, HashSet<string> tableNames, ValidationResult result)
+    {
+        var virtualTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var table in schema.VirtualTables)
+        {
+            if (!virtualTableNames.Add(table.Name))
+                result.Errors.Add($"Duplicate virtual table name: '{table.Name}'.");
+
+            if (tableNames.Contains(table.Name))
+                result.Errors.Add($"Virtual table '{table.Name}' has the same name as a table.");
+
+            if (!IsValidIdentifier(table.Name))
+                result.Errors.Add($"Invalid virtual table name: '{table.Name}'.");
+
+            if (table.Name.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase))
+                result.Errors.Add($"Virtual table name '{table.Name}' uses the reserved 'sqlite_' prefix.");
+
+            if (!IsValidIdentifier(table.Module))
+                result.Errors.Add($"Virtual table '{table.Name}' has an invalid module name: '{table.Module}'.");
+
+            // A module names its shadow tables "<name>_<suffix>" (FTS5: _data, _idx, _content, _docsize,
+            // _config), so a table with that prefix may collide with one when the virtual table is created.
+            foreach (var item in tableNames.Where(p => p.StartsWith(table.Name + "_", StringComparison.OrdinalIgnoreCase)))
+                result.Warnings.Add($"Table '{item}' may collide with a shadow table of virtual table '{table.Name}'.");
+        }
     }
 
     private static void DetectCircularForeignKeys(SchemaDefinition schema, ValidationResult result)

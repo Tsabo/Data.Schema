@@ -45,6 +45,8 @@ public sealed partial class SqliteSchemaReader : ISchemaReader
             schema.Tables.Add(table);
         }
 
+        schema.VirtualTables.AddRange(await GetVirtualTablesAsync(connection, cancellationToken));
+
         if (_options.CacheSchema)
             _cache = schema;
 
@@ -63,6 +65,32 @@ public sealed partial class SqliteSchemaReader : ISchemaReader
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             tables.Add(reader.GetString(0));
+
+        return tables;
+    }
+
+    private async Task<List<VirtualTableDefinition>> GetVirtualTablesAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        // Read from the stored DDL rather than PRAGMA table_info, which needs the module loaded on this
+        // connection. Shadow tables are ordinary CREATE TABLE statements and are not matched.
+        var tables = new List<VirtualTableDefinition>();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name";
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var name = reader.GetString(0);
+
+            if (_options.IgnoredTables.Contains(name, StringComparer.OrdinalIgnoreCase))
+                continue;
+
+            // A statement that cannot be parsed is skipped rather than failing the whole read.
+            if (!SqliteVirtualTableSql.TryParse(reader.GetString(1), out var module, out var arguments))
+                continue;
+
+            tables.Add(new VirtualTableDefinition { Name = name, Module = module, Arguments = arguments });
+        }
 
         return tables;
     }
