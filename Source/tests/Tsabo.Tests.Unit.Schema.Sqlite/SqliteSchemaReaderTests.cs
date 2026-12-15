@@ -190,4 +190,18 @@ public class SqliteSchemaReaderTests
         await Assert.That(cols[1].Name).IsEqualTo("Second");
         await Assert.That(cols[2].Name).IsEqualTo("Third");
     }
+
+    [Test]
+    public async Task ReadAsync_VirtualTableAndItsShadowTables_AreSkipped()
+    {
+        await using var connection = CreateConnection();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "CREATE TABLE \"Docs\" (\"Id\" INTEGER PRIMARY KEY, \"Body\" TEXT NOT NULL); CREATE VIRTUAL TABLE \"Docs_fts\" USING fts5(body);";
+        await cmd.ExecuteNonQueryAsync();
+
+        var reader = new SqliteSchemaReader(connection.ConnectionString, new SchemaOptions { CacheSchema = false });
+        var schema = await reader.ReadAsync();
+
+        await Assert.That(schema.Tables.Select(p => p.Name)).IsEquivalentTo(["Docs"]);
+    }
 }
