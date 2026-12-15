@@ -55,7 +55,10 @@ public sealed partial class SqliteSchemaReader : ISchemaReader
     {
         var tables = new List<string>();
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
+        // Virtual tables (FTS5, vec0, ...) and their shadow tables are not part of the model, and reading a
+        // virtual table's columns needs its module loaded on this connection. Only ordinary tables are read.
+        // Columns: schema, name, type, ncol, wr, strict.
+        cmd.CommandText = "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
