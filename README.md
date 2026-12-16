@@ -83,6 +83,12 @@ if (diff.HasChanges)
 }
 ```
 
+## Requirements
+
+- .NET 10.
+- SQLite 3.37 or newer. The SQLite bundled with `Microsoft.Data.Sqlite` meets this; a system SQLite may not.
+- SQL Server 2016 or newer (the generated SQL uses `DROP CONSTRAINT IF EXISTS`).
+
 ## Packages
 
 | Package | Description |
@@ -95,7 +101,11 @@ if (diff.HasChanges)
 
 Install only what you need — each provider package pulls in only its own driver.
 
+Every package is trim- and Native AOT-compatible. [`samples/Tsabo.Data.Schema.AotSample`](Source/samples/Tsabo.Data.Schema.AotSample) is published with Native AOT in CI to prove it.
+
 ## Options
+
+`SchemaOptions` is read by the reader, the comparer and the migrator, so pass the same instance to all three:
 
 ```csharp
 var options = new SchemaOptions
@@ -106,10 +116,17 @@ var options = new SchemaOptions
     CacheSchema    = true,               // cache the live read (default: true)
 };
 
-var result = await migrator.MigrateAsync(diff, options);
+var current = await new SqliteSchemaReader(connectionString, options).ReadAsync();
+var diff    = new SqliteSchemaComparer().Compare(current, target, options);
+var result  = await new SqliteSchemaMigrator(connectionString).MigrateAsync(diff, options);
+
 foreach (var op in result.Operations)
     Console.WriteLine(op.Sql);
 ```
+
+- `IgnoredTables` and `IgnoredColumns` match by name, ignoring case. A column name is ignored in every table. The reader leaves ignored tables and columns out, and the comparer still lists operations for them but marks them `IsIgnored`, so the migrator skips them and `SchemaDiff.HasChanges` doesn't count them.
+- `DryRun` returns the operations and warnings without opening a connection or running any hooks.
+- With `CacheSchema`, a reader returns its first result on every later `ReadAsync`. To re-read after migrating, use a new reader or turn caching off.
 
 ## Hooks
 
@@ -125,6 +142,22 @@ public class BackupHook : IMigrationHook
 
 var migrator = new SqliteSchemaMigrator(connectionString, [new BackupHook()]);
 ```
+
+`BeforeAsync` runs before the connection and transaction are opened. `AfterAsync` runs only after the transaction commits. If an operation fails, the transaction is rolled back, `AfterAsync` is skipped, and the result's `Operations` lists only the operations that had completed before the failure. Hooks don't run on a dry run.
+
+## JSON
+
+A `SchemaDefinition` can be saved and loaded as JSON, for example to ship the target schema with your app or to snapshot a live database:
+
+```csharp
+await SchemaSerializer.ExportToFileAsync(current, "schema.json");
+var target = await SchemaSerializer.ImportFromFileAsync("schema.json");
+
+string json = SchemaSerializer.ToJson(target);
+var copy    = SchemaSerializer.FromJson(json);
+```
+
+Property names are camelCase and enums are written as strings. Serialization uses a source-generated context, so it works under trimming and Native AOT.
 
 ## Keys, Indexes and Relationships
 
@@ -153,12 +186,16 @@ new TableDefinition
 }
 ```
 
+- `IsAutoIncrement` on a primary key column becomes `AUTOINCREMENT` on an SQLite `INTEGER PRIMARY KEY`, `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` on PostgreSQL, and `IDENTITY(1,1)` on SQL Server.
+- A `NOT NULL` column added to an existing table needs a default for the existing rows. Without a `DefaultValue`, one is chosen from the type: `0` for numbers, `''` for text, and on PostgreSQL and SQL Server the current time for dates and a new UUID for UUID columns.
 - `OnDelete` accepts `NoAction` (the default), `Restrict`, `Cascade`, `SetNull` and `SetDefault`. The validators reject `SetNull` on a non-nullable column.
 - An index whose columns, uniqueness or filter change is dropped and recreated. A foreign key whose referenced column or `OnDelete` changes is dropped and re-added (SQLite cannot do this; see Limitations).
 - Filters are compared as text after removing identifier quotes, whitespace differences, letter case, outer parentheses and PostgreSQL `::type` casts. Inner parentheses matter, so write a compound predicate the way PostgreSQL stores it, with each operand parenthesised: `("DeletedAt" IS NULL) AND ("Name" <> '')`. Otherwise the index is recreated on every run.
 - SQLite does not store foreign key names. The reader recovers them from `CONSTRAINT name` in the `CREATE TABLE` text, and the SQLite comparer matches foreign keys by column and referenced column rather than by name.
 
 ## Validation
+
+Validate a target schema before comparing it:
 
 ```csharp
 var validator = new SqliteSchemaValidator();
@@ -169,6 +206,16 @@ if (!result.IsValid)
         Console.WriteLine(error);
 ```
 
+Each provider's validator reports:
+
+- duplicate table, column or index names;
+- names that aren't plain identifiers (letters, digits and `_` only);
+- tables without a primary key;
+- column types the provider doesn't recognise (the check uses the base type, so `VARCHAR(50)` is fine);
+- foreign keys that point at a missing table or column, are `SetNull` on a non-nullable column, or reference their own table.
+
+The SQLite validator also rejects circular foreign keys between tables and names that start with the reserved `sqlite_` prefix.
+
 ## Reading from EF Core
 
 If you already have a `DbContext`, you can derive the target schema from it instead of defining it by hand:
@@ -178,15 +225,18 @@ var reader = new EFCoreSchemaReader(dbContext);
 var target = await reader.ReadAsync();
 ```
 
-This uses `GetRelationalTypeMapping().StoreType` under the hood, so the column types it returns are whatever the configured provider actually uses — no manual type mapping required.
+This reads EF Core's relational model, so the column types it returns are whatever the configured provider actually uses — no manual type mapping required. Owned types that share their owner's table or are stored as a JSON column are read correctly, as one table. Tables marked with `ExcludeFromMigrations()` are skipped. A composite foreign key comes back as one `ForeignKeyDefinition` per column, all with the constraint's name.
 
 ## Limitations
 
 - **SQLite does not support `ALTER COLUMN`** — type changes are flagged as warnings and skipped. A table rebuild is required; this library does not perform it automatically.
+- Column changes are detected from the type alone, plus nullability on PostgreSQL. PostgreSQL and SQL Server alter the column in place. Changes to a column's default, and nullability changes on SQLite and SQL Server, are not detected.
+- Only ordinary tables are read; views are ignored.
 - Schema reading is scoped to the `dbo` schema (SQL Server) and `public` schema (PostgreSQL). Multi-schema support is not currently planned.
 - **SQLite cannot add or change a foreign key on an existing table.** A new foreign key, or a changed `OnDelete`, is flagged as a warning and skipped; foreign keys take effect when the table is created.
 - Tables and columns missing from the target are left in place; `DROP TABLE` and `DROP COLUMN` are never generated. Indexes and foreign keys are only dropped when they are recreated with a new definition.
 - Foreign keys are single-column: `ForeignKeyDefinition` has one `Column` and one `ReferencedColumn`.
+- Self-referencing foreign keys are not supported, and SQLite also rejects circular references between tables.
 
 ## License
 
