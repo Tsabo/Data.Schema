@@ -183,17 +183,20 @@ var target = new SchemaDefinition
 - Missing virtual tables are created after ordinary tables, so an external-content FTS5 table can name its content table.
 - Arguments are compared after whitespace is normalised; quoted text and letter case are significant.
 - A virtual table cannot be altered. When its module or arguments change, the comparer warns and skips it. Set `RecreateOnChange = true` to drop and recreate it instead. That loses any data the table stores itself, which includes a plain FTS5 table like the one above. An external-content or contentless FTS5 table only needs `INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')` afterwards.
-- FTS5 and R*Tree are built into the SQLite that Microsoft.Data.Sqlite bundles and need no setup. Only a module that isn't built in, such as sqlite-vec's `vec0`, has to be loaded, and only on the migrator's connection, since the migrator opens its own. The reader never needs it.
-
-  ```csharp
-  // Only for modules that are not built in, e.g. sqlite-vec. Not needed for FTS5.
-  var migrator = new SqliteSchemaMigrator(connectionString)
-  {
-      ConfigureConnection = connection => connection.LoadExtension("vec0"),
-  };
-  ```
-
+- FTS5 and R*Tree need no setup: they are built into the SQLite that Microsoft.Data.Sqlite bundles.
 - EF Core has no notion of a virtual table. If an entity maps onto one, exclude it from the EF-derived schema and add a `VirtualTableDefinition` by hand. The PostgreSQL and SQL Server providers ignore `VirtualTables`, and their validators warn when the list is not empty.
+
+### Modules that are not built in (optional)
+
+Only a module that isn't built in, such as sqlite-vec's `vec0`, has to be loaded, and only on the migrator's connection, since the migrator opens its own. The reader never needs it. The module's native library must ship with your application.
+
+```csharp
+// Only for modules that are not built in, e.g. sqlite-vec. Not needed for FTS5.
+var migrator = new SqliteSchemaMigrator(connectionString)
+{
+    ConfigureConnection = connection => connection.LoadExtension("vec0"),
+};
+```
 
 ## Validation
 
