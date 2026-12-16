@@ -183,9 +183,10 @@ var target = new SchemaDefinition
 - Missing virtual tables are created after ordinary tables, so an external-content FTS5 table can name its content table.
 - Arguments are compared after whitespace is normalised; quoted text and letter case are significant.
 - A virtual table cannot be altered. When its module or arguments change, the comparer warns and skips it. Set `RecreateOnChange = true` to drop and recreate it instead. That loses any data the table stores itself, which includes a plain FTS5 table like the one above. An external-content or contentless FTS5 table only needs `INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')` afterwards.
-- FTS5 and R*Tree are built into the SQLite that Microsoft.Data.Sqlite bundles. Load any other module on the migrator's connection:
+- FTS5 and R*Tree are built into the SQLite that Microsoft.Data.Sqlite bundles and need no setup. Only a module that isn't built in, such as sqlite-vec's `vec0`, has to be loaded, and only on the migrator's connection, since the migrator opens its own. The reader never needs it.
 
   ```csharp
+  // Only for modules that are not built in, e.g. sqlite-vec. Not needed for FTS5.
   var migrator = new SqliteSchemaMigrator(connectionString)
   {
       ConfigureConnection = connection => connection.LoadExtension("vec0"),
