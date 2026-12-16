@@ -55,7 +55,7 @@ jobs:
           path: ./nupkgs/*.nupkg
           if-no-files-found: error
 
-  # Runs on Windows so the packages can be signed with the Certum certificate through SimplySign Desktop
+  # Runs on Windows so the DLLs and packages can be signed with the Certum certificate through SimplySign Desktop
   # (see docs/CODE_SIGNING.md). Signing is skipped, and the packages left unsigned, until CERTUM_KEY_ID is set.
   publish:
     name: Sign & Publish
@@ -101,7 +101,7 @@ jobs:
           certum-key-id: ${{ secrets.CERTUM_KEY_ID }}
           simplysign-url: ${{ env.SIMPLYSIGN_URL }}
 
-      - name: Sign packages
+      - name: Sign DLLs and packages
         if: env.CERTUM_KEY_ID != ''
         shell: pwsh
         run: ./scripts/sign-packages.ps1 -Path ./nupkgs

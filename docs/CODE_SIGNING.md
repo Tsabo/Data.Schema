@@ -1,8 +1,15 @@
 # Code Signing
 
-Released NuGet packages are author-signed with the same Certum code signing certificate as ClipMate and Door Simulator (Jeremy Brown, issued by Certum Code Signing 2021 CA). The private key lives in Certum's cloud, so it is reached through **SimplySign Desktop**. Once SimplySign Desktop is logged in, the certificate appears in the Windows certificate store and `dotnet nuget sign` can use it.
+Released NuGet packages, and the DLLs inside them, are signed with the same Certum code signing certificate as ClipMate and Door Simulator (Jeremy Brown, issued by Certum Code Signing 2021 CA). The private key lives in Certum's cloud, so it is reached through **SimplySign Desktop**. Once SimplySign Desktop is logged in, the certificate appears in the Windows certificate store and `signtool` and `dotnet nuget sign` can use it.
 
-The package IDs and contents are unchanged. The signature is added to each `.nupkg`, and nuget.org adds its own repository signature on top. The assemblies inside the packages are not Authenticode-signed.
+## What gets signed
+
+`scripts/sign-packages.ps1` signs each `.nupkg` in two steps:
+
+1. **The DLLs** get an Authenticode signature. It stays with them in the apps that use the packages, so it shows the publisher and satisfies policies that only allow signed code.
+2. **The package** gets a NuGet author signature, which nuget.org requires. nuget.org adds its own repository signature on top.
+
+The DLLs have to be signed first, because changing a package breaks its signature. The script fails if any signature is not valid or not from the expected certificate.
 
 Every signature uses SHA-256 and an RFC 3161 timestamp from `http://time.certum.pl`, so it stays valid after the certificate expires.
 
@@ -47,10 +54,18 @@ $env:CERTUM_KEY_ID = '372659B4402149D52D013F4F3B1403A61534C17A'
 ./scripts/sign-packages.ps1 -Path ./nupkgs
 ```
 
+`signtool.exe` comes from the Windows 10/11 SDK. The script uses the newest x64 copy under `C:\Program Files (x86)\Windows Kits\10\bin`.
+
 ## Verifying a package
 
 ```powershell
 dotnet nuget verify Tsabo.Data.Schema.<version>.nupkg --all -v normal
+```
+
+To check a DLL, for example from the NuGet cache:
+
+```powershell
+Get-AuthenticodeSignature "$HOME\.nuget\packages\tsabo.data.schema\<version>\lib\net10.0\Tsabo.Data.Schema.dll"
 ```
 
 ## Renewing the certificate
