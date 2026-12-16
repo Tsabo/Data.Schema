@@ -6,12 +6,11 @@ on:
       - 'v*.*.*'
 
 jobs:
-  publish:
-    name: Pack & Publish
+  pack:
+    name: Build, Test & Pack
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
 
     steps:
       - name: Checkout
@@ -48,6 +47,64 @@ jobs:
 
       - name: Pack
         run: dotnet pack Source/Tsabo.Data.Schema.slnx --no-build --configuration Release --output ./nupkgs
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: nupkgs
+          path: ./nupkgs/*.nupkg
+          if-no-files-found: error
+
+  # Runs on Windows so the packages can be signed with the Certum certificate through SimplySign Desktop
+  # (see docs/CODE_SIGNING.md). Signing is skipped, and the packages left unsigned, until CERTUM_KEY_ID is set.
+  publish:
+    name: Sign & Publish
+    needs: pack
+    runs-on: windows-latest
+    environment: signing
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CERTUM_KEY_ID: ${{ secrets.CERTUM_KEY_ID }}
+      SIMPLYSIGN_URL: 'https://files.certum.eu/software/SimplySignDesktop/Windows/9.4.3.90/SimplySignDesktop-9.4.3.90-64-bit-en.msi'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download packages
+        uses: actions/download-artifact@v8
+        with:
+          name: nupkgs
+          path: ./nupkgs
+
+      - name: Cache SimplySign Desktop installer
+        if: env.CERTUM_KEY_ID != ''
+        uses: actions/cache@v6
+        with:
+          path: SimplySignDesktop.msi
+          key: simplysign-msi-${{ env.SIMPLYSIGN_URL }}
+
+      # Installs SimplySign Desktop and logs in with the TOTP, so the Certum certificate is in the store
+      - name: Set up Certum SimplySign
+        if: env.CERTUM_KEY_ID != ''
+        uses: dismine/windows-app-signing-setup-action@v1
+        with:
+          certum-username: ${{ secrets.CERTUM_USERNAME }}
+          certum-otp-uri: ${{ secrets.CERTUM_OTP_URI }}
+          certum-key-id: ${{ secrets.CERTUM_KEY_ID }}
+          simplysign-url: ${{ env.SIMPLYSIGN_URL }}
+
+      - name: Sign packages
+        if: env.CERTUM_KEY_ID != ''
+        shell: pwsh
+        run: ./scripts/sign-packages.ps1 -Path ./nupkgs
 
       - name: NuGet login
         id: login
